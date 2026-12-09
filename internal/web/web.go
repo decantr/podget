@@ -28,7 +28,7 @@ var index_template = template.Must(template.New("index.html").Funcs(template.Fun
 	"ago": ago,
 }).ParseFS(web_files, "templates/index.html"))
 
-const default_keep = 10
+const default_keep = 0
 
 type server struct {
 	store    *store.Store

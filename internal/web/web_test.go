@@ -186,8 +186,8 @@ func TestAddFeedWithOnlySourceUsesDefaults(t *testing.T) {
 	if !ok {
 		t.Fatalf("no feed at indeepgeek, have %+v", app.store.List())
 	}
-	if feed.Keep != 10 || feed.SponsorBlock || feed.Numbered {
-		t.Errorf("feed = %+v, want keep 10 and both options off when the form leaves them out", feed)
+	if feed.Keep != 0 || feed.SponsorBlock || feed.Numbered {
+		t.Errorf("feed = %+v, want keep 0 (every episode) and both options off when the form leaves them out", feed)
 	}
 	if app.fetcher.State("indeepgeek") != "queued" {
 		t.Errorf("state = %q, want the new feed queued", app.fetcher.State("indeepgeek"))
