@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	{{if .Busy}}<meta http-equiv="refresh" content="10">{{end}}
+	<title>podget</title>
+	<style>
+		:root {
+			color-scheme: light dark;
+			--fg: #1d1d1f;
+			--muted: #6e6e73;
+			--bg: #f5f5f7;
+			--card: #ffffff;
+			--line: #d2d2d7;
+			--accent: #0a66c2;
+			--bad: #c0392b;
+		}
+		@media (prefers-color-scheme: dark) {
+			:root {
+				--fg: #f5f5f7;
+				--muted: #a1a1a6;
+				--bg: #111113;
+				--card: #1c1c1e;
+				--line: #3a3a3c;
+				--accent: #4da3ff;
+				--bad: #ff6b5b;
+			}
+		}
+		* { box-sizing: border-box; }
+		body {
+			margin: 0 auto;
+			max-width: 760px;
+			padding: 24px 16px 64px;
+			font: 15px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+			color: var(--fg);
+			background: var(--bg);
+		}
+		h1 { font-size: 22px; margin: 0 0 20px; }
+		h2 { font-size: 15px; margin: 32px 0 10px; color: var(--muted); font-weight: 600; }
+		.card {
+			background: var(--card);
+			border: 1px solid var(--line);
+			border-radius: 10px;
+			padding: 14px 16px;
+			margin-bottom: 10px;
+		}
+		.row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+		.title { font-weight: 600; flex: 1; min-width: 0; }
+		.meta { color: var(--muted); font-size: 13px; margin: 4px 0 10px; }
+		.error { color: var(--bad); font-size: 13px; margin: 0 0 10px; overflow-wrap: anywhere; }
+		.state { font-size: 12px; color: var(--accent); }
+		input[type=text], input[type=url], input[type=number] {
+			font: inherit;
+			color: inherit;
+			background: var(--bg);
+			border: 1px solid var(--line);
+			border-radius: 6px;
+			padding: 6px 8px;
+		}
+		.url { flex: 1; min-width: 0; font-family: ui-monospace, Menlo, monospace; font-size: 13px; }
+		button {
+			font: inherit;
+			font-size: 13px;
+			color: inherit;
+			background: var(--bg);
+			border: 1px solid var(--line);
+			border-radius: 6px;
+			padding: 6px 10px;
+			cursor: pointer;
+		}
+		button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+		button.danger { color: var(--bad); }
+		form.inline { display: inline; }
+		label { display: block; font-size: 13px; color: var(--muted); margin: 10px 0 4px; }
+		label.check { display: flex; gap: 6px; align-items: center; color: var(--fg); }
+		.fields input[type=text], .fields input[type=url] { width: 100%; }
+		.empty { color: var(--muted); }
+		.hint { color: var(--muted); font-size: 12px; margin: 4px 0 0; }
+	</style>
+</head>
+<body>
+	<h1>podget</h1>
+
+	{{range .Feeds}}
+	<div class="card">
+		<div class="row">
+			<div class="title">{{.Title}}</div>
+			{{if .State}}<span class="state">{{.State}}…</span>{{end}}
+		</div>
+		<div class="meta">
+			/{{.Slug}}/ · {{.Episodes}} {{if .Keep}}of {{.Keep}} {{end}}episodes{{if not .Keep}} (keeping all){{end}} · checked {{ago .LastRun}}{{if .SponsorBlock}} · SponsorBlock{{end}}{{if .Numbered}} · numbered{{with .Series}} ({{.}} #N){{end}}{{end}}
+			{{if .Latest}}<br>Latest: {{.Latest}}{{end}}
+		</div>
+		{{if .LastError}}<p class="error">{{.LastError}}</p>{{end}}
+		<div class="row">
+			<input class="url" type="text" value="{{.URL}}" readonly onclick="this.select()">
+			<button type="button" onclick="navigator.clipboard.writeText('{{.URL}}'); this.textContent = 'Copied'">Copy</button>
+			<form class="inline" method="post" action="/feeds/{{.Slug}}/refresh">
+				<button>Refresh</button>
+			</form>
+			<form class="inline" method="post" action="/feeds/{{.Slug}}/delete" onsubmit="return confirm('Delete {{.Slug}} and its downloaded episodes?')">
+				<button class="danger">Delete</button>
+			</form>
+		</div>
+	</div>
+	{{else}}
+	<p class="empty">No feeds yet.</p>
+	{{end}}
+
+	<h2>Add a feed</h2>
+	<form class="card fields" method="post" action="/feeds">
+		{{if .Error}}<p class="error">{{.Error}}</p>{{end}}
+		<label for="source">YouTube channel or playlist URL</label>
+		<input id="source" name="source" type="url" required placeholder="https://www.youtube.com/@channel" value="{{.Form.Source}}" oninput="showSlug()">
+		<label for="name">Name</label>
+		<input id="name" name="name" type="text" placeholder="From the @handle if left empty" value="{{.Form.Name}}" oninput="showSlug()">
+		<p class="hint" id="slug-hint"></p>
+		<label for="keep">Episodes to keep</label>
+		<input id="keep" name="keep" type="number" min="0" value="{{.Form.Keep}}">
+		<p class="hint">0 keeps every episode. The first fetch then downloads the whole back catalogue, about 60 MB per hour of audio.</p>
+		<label class="check"><input name="sponsorblock" type="checkbox" {{if .Form.SponsorBlock}}checked{{end}}> Cut sponsor segments (SponsorBlock)</label>
+		<label class="check"><input name="numbered" type="checkbox" {{if .Form.Numbered}}checked{{end}} onchange="document.getElementById('series-field').hidden = !this.checked"> Is numbered</label>
+		<div id="series-field" {{if not .Form.Numbered}}hidden{{end}}>
+			<label for="series">Series name</label>
+			<input id="series" name="series" type="text" placeholder="Standup" value="{{.Form.Series}}">
+			<p class="hint">Only videos titled 'Series #N' are downloaded, saved as 0081 - Title.m4a. Leave empty to take any #N. Shows that aren't numbered are saved by date: 2026-12-04 - Title.m4a.</p>
+		</div>
+		<p><button class="primary">Add feed</button></p>
+	</form>
+	<script>
+		// Same rules as store.Slugify, so the preview matches the URL the server makes
+		function showSlug() {
+			let name = document.getElementById("name").value.trim();
+			if (!name) {
+				const handle = document.getElementById("source").value.match(/\/@([^\/?#]+)/);
+				name = handle ? handle[1] : "";
+			}
+			const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+/, "").slice(0, 40).replace(/-+$/, "");
+			document.getElementById("slug-hint").textContent = slug ? "Feed URL: " + location.origin + "/" + slug + "/feed.xml" : "";
+		}
+		showSlug();
+	</script>
+</body>
+</html>

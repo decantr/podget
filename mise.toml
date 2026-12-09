@@ -1,0 +1,37 @@
+[tools]
+go = "1.27.4"
+
+[env]
+CGO_ENABLED = "0"
+GOVULNCHECK = "golang.org/x/vuln/cmd/govulncheck@v1.9.0"
+
+[tasks.run]
+description = "Run against .data/; set YTDLP to use another yt-dlp"
+run = 'go run ./cmd/podget -data .data -listen 127.0.0.1:8080 -yt-dlp "${YTDLP:-yt-dlp}"'
+
+[tasks.test]
+description = "Vet and test"
+run = ["go vet ./...", "go test ./..."]
+
+[tasks.fmt]
+description = "Format the Go code"
+run = "gofmt -w ."
+
+[tasks.vuln]
+description = "Check for known vulnerabilities"
+run = "go run $GOVULNCHECK ./..."
+
+[tasks.vuln-release]
+description = "Check the latest release for known vulnerabilities"
+run = "scripts/vuln-release.sh"
+
+[tasks.build]
+description = "Build for this machine"
+run = 'go build -trimpath -ldflags "-s -w -X main.version=${VERSION:-$(git describe --tags --always --dirty)}" -o build/podget ./cmd/podget'
+
+[tasks.build-linux]
+description = "Build static Linux binaries for amd64 and arm64"
+run = [
+	'GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=${VERSION:-$(git describe --tags --always --dirty)}" -o build/podget-linux-amd64 ./cmd/podget',
+	'GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w -X main.version=${VERSION:-$(git describe --tags --always --dirty)}" -o build/podget-linux-arm64 ./cmd/podget',
+]
