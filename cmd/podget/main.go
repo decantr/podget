@@ -16,6 +16,7 @@ import (
 
 	"podget/internal/cut"
 	"podget/internal/fetch"
+	"podget/internal/sponsorblock"
 	"podget/internal/store"
 	"podget/internal/web"
 )
@@ -35,6 +36,7 @@ func main() {
 	ytdlp := flag.String("yt-dlp", "yt-dlp", "yt-dlp command")
 	ffmpeg := flag.String("ffmpeg", "ffmpeg", "ffmpeg command, for cutting sponsor segments")
 	ffprobe := flag.String("ffprobe", "ffprobe", "ffprobe command")
+	max_wait := flag.Duration("sponsorblock-wait", 24*time.Hour, "how long a new episode waits for SponsorBlock segments before it is published uncut")
 	healthcheck := flag.Bool("healthcheck", false, "check that the server at -listen is up, then exit")
 	flag.Parse()
 
@@ -54,7 +56,14 @@ func main() {
 	if *media_dir == "" {
 		*media_dir = filepath.Join(*data_dir, "media")
 	}
-	feed_fetcher := fetch.New(feed_store, *data_dir, *media_dir, *ytdlp, cut.Cutter{FFmpeg: *ffmpeg, FFprobe: *ffprobe})
+	feed_fetcher := fetch.New(feed_store, fetch.Config{
+		DataDir:      *data_dir,
+		MediaDir:     *media_dir,
+		Ytdlp:        *ytdlp,
+		Cutter:       cut.Cutter{FFmpeg: *ffmpeg, FFprobe: *ffprobe},
+		SponsorBlock: sponsorblock.New(),
+		MaxWait:      *max_wait,
+	})
 	if err := feed_fetcher.Prepare(); err != nil {
 		log.Fatal(err)
 	}

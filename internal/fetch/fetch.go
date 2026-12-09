@@ -20,12 +20,26 @@ import (
 	"podget/internal/cut"
 	"podget/internal/naming"
 	"podget/internal/show"
+	"podget/internal/sponsorblock"
 	"podget/internal/store"
 )
 
 const fetch_timeout = 3 * time.Hour
 
-const sponsor_categories = "sponsor,selfpromo,interaction"
+const (
+	held_check = 30 * time.Minute
+	// Refresh runs after every yt-dlp item, so a backfill would otherwise ask SponsorBlock hundreds of times per held episode
+	ask_again = 10 * time.Minute
+)
+
+type Config struct {
+	DataDir      string
+	MediaDir     string
+	Ytdlp        string
+	Cutter       cut.Cutter
+	SponsorBlock sponsorblock.Client
+	MaxWait      time.Duration
+}
 
 type Fetcher struct {
 	store     *store.Store
@@ -33,23 +47,32 @@ type Fetcher struct {
 	media_dir string
 	ytdlp     string
 	cutter    cut.Cutter
+	sponsor   sponsorblock.Client
+	max_wait  time.Duration
 	queue     chan string
+
+	// Held by a fetch, so the check for held episodes never refreshes a feed at the same time
+	work sync.Mutex
 
 	mu      sync.Mutex
 	pending map[string]bool
 	running string
 	cancel  context.CancelFunc
+	asked   map[string]time.Time
 }
 
-func New(s *store.Store, data_dir string, media_dir string, ytdlp string, cutter cut.Cutter) *Fetcher {
+func New(s *store.Store, c Config) *Fetcher {
 	return &Fetcher{
 		store:     s,
-		data_dir:  data_dir,
-		media_dir: media_dir,
-		ytdlp:     ytdlp,
-		cutter:    cutter,
+		data_dir:  c.DataDir,
+		media_dir: c.MediaDir,
+		ytdlp:     c.Ytdlp,
+		cutter:    c.Cutter,
+		sponsor:   c.SponsorBlock,
+		max_wait:  c.MaxWait,
 		queue:     make(chan string, 256),
 		pending:   map[string]bool{},
+		asked:     map[string]time.Time{},
 	}
 }
 
@@ -145,6 +168,8 @@ func (f *Fetcher) Schedule(ctx context.Context, interval time.Duration) {
 	f.EnqueueAll()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	held := time.NewTicker(held_check)
+	defer held.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -152,6 +177,8 @@ func (f *Fetcher) Schedule(ctx context.Context, interval time.Duration) {
 		case <-ticker.C:
 			f.updateYtdlp(ctx)
 			f.EnqueueAll()
+		case <-held.C:
+			f.publishWaiting(ctx)
 		}
 	}
 }
@@ -168,22 +195,22 @@ func (f *Fetcher) updateYtdlp(ctx context.Context) {
 	log.Printf("yt-dlp update: %s", last)
 }
 
-func (f *Fetcher) fetchOne(parent context.Context, slug string) {
+// Caller holds f.work, as there is one running slot; DeleteFeed cancels a claimed feed and release then removes its files
+func (f *Fetcher) claim(parent context.Context, slug string) (context.Context, store.Feed, func(), bool) {
 	ctx, cancel := context.WithTimeout(parent, fetch_timeout)
-	defer cancel()
-
 	f.mu.Lock()
-	delete(f.pending, slug)
 	feed, ok := f.store.Get(slug)
 	if !ok {
 		f.mu.Unlock()
-		return
+		cancel()
+		return nil, store.Feed{}, nil, false
 	}
 	f.running = slug
 	f.cancel = cancel
 	f.mu.Unlock()
 
-	defer func() {
+	release := func() {
+		cancel()
 		f.mu.Lock()
 		f.running = ""
 		f.cancel = nil
@@ -193,7 +220,23 @@ func (f *Fetcher) fetchOne(parent context.Context, slug string) {
 				log.Printf("%s: deleting files: %v", slug, err)
 			}
 		}
-	}()
+	}
+	return ctx, feed, release, true
+}
+
+func (f *Fetcher) fetchOne(parent context.Context, slug string) {
+	f.work.Lock()
+	defer f.work.Unlock()
+
+	f.mu.Lock()
+	delete(f.pending, slug)
+	f.mu.Unlock()
+
+	ctx, feed, release, ok := f.claim(parent, slug)
+	if !ok {
+		return
+	}
+	defer release()
 
 	started := time.Now()
 	log.Printf("%s: fetching %s", slug, feed.Source)
@@ -242,10 +285,6 @@ func ytdlpArgs(feed store.Feed) []string {
 	if feed.Keep > 0 {
 		args = append(args, "--playlist-end", strconv.Itoa(feed.Keep))
 	}
-	if feed.SponsorBlock {
-		// Only marked: yt-dlp cuts exactly at SponsorBlock's times, which can leave the start of a sponsor read in
-		args = append(args, "--sponsorblock-mark", sponsor_categories)
-	}
 	return append(args, "--", feed.Source)
 }
 
@@ -284,7 +323,7 @@ func (f *Fetcher) download(ctx context.Context, feed store.Feed) error {
 }
 
 func (f *Fetcher) options(ctx context.Context, feed store.Feed) show.Options {
-	return show.Options{
+	options := show.Options{
 		Keep:     feed.Keep,
 		Remove:   f.remover(ctx, feed.Slug),
 		MediaDir: f.media_dir,
@@ -293,6 +332,10 @@ func (f *Fetcher) options(ctx context.Context, feed store.Feed) show.Options {
 		Numbered: feed.Numbered,
 		Series:   feed.Series,
 	}
+	if feed.SponsorBlock {
+		options.Segments = f.segmentsFor(ctx, feed.Slug)
+	}
+	return options
 }
 
 func matchFilter(feed store.Feed) string {
@@ -368,4 +411,64 @@ func logLines(slug string, r io.Reader, on_next_item func()) string {
 func lastLine(s string) string {
 	lines := strings.Split(strings.TrimSpace(s), "\n")
 	return lines[len(lines)-1]
+}
+
+func (f *Fetcher) segmentsFor(ctx context.Context, slug string) func(string, time.Time) ([]cut.Segment, bool) {
+	return func(id string, published time.Time) ([]cut.Segment, bool) {
+		out_of_time := time.Since(published) >= f.max_wait
+		f.mu.Lock()
+		last := f.asked[id]
+		f.mu.Unlock()
+		if !out_of_time && time.Since(last) < ask_again {
+			return nil, false
+		}
+
+		segments, err := f.sponsor.Segments(ctx, id)
+		f.mu.Lock()
+		f.asked[id] = time.Now()
+		f.mu.Unlock()
+		if err != nil {
+			log.Printf("%s: %s: asking SponsorBlock: %v", slug, id, err)
+		}
+		ready := len(segments) > 0 || out_of_time
+		if ready {
+			f.mu.Lock()
+			delete(f.asked, id)
+			f.mu.Unlock()
+			if len(segments) == 0 {
+				log.Printf("%s: %s: no SponsorBlock segments after %s, publishing uncut", slug, id, f.max_wait)
+			}
+		}
+		return segments, ready
+	}
+}
+
+// A running fetch refreshes its feed after every item, so this round can skip
+func (f *Fetcher) publishWaiting(parent context.Context) {
+	if !f.work.TryLock() {
+		return
+	}
+	defer f.work.Unlock()
+	for _, listed := range f.store.List() {
+		if !listed.SponsorBlock {
+			continue
+		}
+		details, err := show.Read(f.FeedDir(listed.Slug))
+		if err != nil || details.Waiting == 0 {
+			continue
+		}
+		ctx, feed, release, ok := f.claim(parent, listed.Slug)
+		if !ok {
+			continue
+		}
+		refreshed, err := show.Refresh(f.FeedDir(feed.Slug), f.options(ctx, feed))
+		release()
+		if err != nil {
+			log.Printf("%s: publishing held episodes: %v", feed.Slug, err)
+			continue
+		}
+		if refreshed.Waiting < details.Waiting {
+			log.Printf("%s: published %d held episodes, %d still waiting for SponsorBlock", feed.Slug, details.Waiting-refreshed.Waiting, refreshed.Waiting)
+		}
+	}
 }

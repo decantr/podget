@@ -72,16 +72,18 @@ func TestRefreshShowSkipsEpisodesWithoutAudio(t *testing.T) {
 	addVideo(t, dir, "done", 2_000, true)
 	addVideo(t, dir, "partial", 3_000, false)
 
-	show, err := Refresh(dir, Options{Keep: 10, MediaDir: dir})
+	only_done_ready := func(id string, _ time.Time) ([]cut.Segment, bool) { return nil, id == "done" }
+
+	show, err := Refresh(dir, Options{Keep: 10, MediaDir: dir, Segments: only_done_ready})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if len(show.Episodes) != 1 || show.Episodes[0].ID != "done" {
-		t.Fatalf("episodes = %+v, want only done", show.Episodes)
+	if len(show.Episodes) != 1 || show.Episodes[0].ID != "done" || show.Waiting != 0 {
+		t.Fatalf("episodes = %+v, %d waiting; want only done, and a partial download is not waiting", show.Episodes, show.Waiting)
 	}
-	if show.Episodes[0].Size != 5 || show.Episodes[0].Duration != 61 {
-		t.Errorf("size %d duration %d, want 5 and 61", show.Episodes[0].Size, show.Episodes[0].Duration)
+	if show.Episodes[0].Size != 5 || show.Episodes[0].Duration != 62 {
+		t.Errorf("size %d duration %d, want 5 and 62 (61.5 rounded)", show.Episodes[0].Size, show.Episodes[0].Duration)
 	}
 }
 
@@ -197,8 +199,8 @@ func TestRefreshShowCutsOnceAndUsesTheNewLength(t *testing.T) {
 	if calls != 2 {
 		t.Errorf("remover called %d times, want a retry after the failure and then no more", calls)
 	}
-	if show.Episodes[0].Duration != 786 {
-		t.Errorf("duration = %d, want 786 after the cut", show.Episodes[0].Duration)
+	if show.Episodes[0].Duration != 787 {
+		t.Errorf("duration = %d, want 787 (786.9 rounded) after the cut", show.Episodes[0].Duration)
 	}
 }
 
@@ -271,5 +273,72 @@ func TestTitlePrefersNameThenChannelThenSlug(t *testing.T) {
 		if got := Title(c.name, c.channel, c.slug); got != c.want {
 			t.Errorf("Title(%q, %q, %q) = %q, want %q", c.name, c.channel, c.slug, got, c.want)
 		}
+	}
+}
+
+func TestRefreshHoldsAnEpisodeUntilItsSegmentsAreReady(t *testing.T) {
+	dir := t.TempDir()
+	media := t.TempDir()
+	addVideo(t, dir, "new", 1_000, true)
+	var cut_with []cut.Segment
+	options := Options{
+		MediaDir: media,
+		Slug:     "show",
+		Remove: func(_ string, segments []cut.Segment, uncut float64) (float64, error) {
+			cut_with = segments
+			return uncut, nil
+		},
+	}
+	ready := false
+	options.Segments = func(id string, _ time.Time) ([]cut.Segment, bool) {
+		return []cut.Segment{{Category: "sponsor", Start: 1, End: 2}}, ready
+	}
+
+	held, err := Refresh(dir, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, still_downloaded := os.Stat(filepath.Join(dir, "new.m4a"))
+	ready = true
+	published, err := Refresh(dir, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(held.Episodes) != 0 || held.Waiting != 1 {
+		t.Errorf("before: %d episodes, %d waiting, want 0 and 1", len(held.Episodes), held.Waiting)
+	}
+	if still_downloaded != nil {
+		t.Error("the held episode was moved out of the download folder")
+	}
+	if len(published.Episodes) != 1 || published.Waiting != 0 {
+		t.Errorf("after: %d episodes, %d waiting, want 1 and 0", len(published.Episodes), published.Waiting)
+	}
+	if len(cut_with) != 1 || cut_with[0].Category != "sponsor" {
+		t.Errorf("cut with %v, want the segments Segments returned", cut_with)
+	}
+}
+
+func TestRefreshKeepsAPublishedEpisodeListed(t *testing.T) {
+	dir := t.TempDir()
+	addVideo(t, dir, "ep", 1_000, true)
+	options := Options{MediaDir: t.TempDir(), Slug: "show"}
+	options.Segments = func(string, time.Time) ([]cut.Segment, bool) { return nil, true }
+	if _, err := Refresh(dir, options); err != nil {
+		t.Fatal(err)
+	}
+	asked := 0
+	options.Segments = func(string, time.Time) ([]cut.Segment, bool) {
+		asked++
+		return nil, false
+	}
+
+	show, err := Refresh(dir, options)
+
+	if err != nil || len(show.Episodes) != 1 || show.Waiting != 0 {
+		t.Errorf("Refresh = %d episodes, %d waiting, %v; want the published episode still listed", len(show.Episodes), show.Waiting, err)
+	}
+	if asked != 0 {
+		t.Errorf("SponsorBlock asked %d times about a published episode, want 0", asked)
 	}
 }

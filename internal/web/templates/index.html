@@ -89,7 +89,7 @@
 			{{if .State}}<span class="state">{{.State}}…</span>{{end}}
 		</div>
 		<div class="meta">
-			/{{.Slug}}/ · {{.Episodes}} {{if .Keep}}of {{.Keep}} {{end}}episodes{{if not .Keep}} (keeping all){{end}} · checked {{ago .LastRun}}{{if .SponsorBlock}} · SponsorBlock{{end}}{{if .Numbered}} · numbered{{with .Series}} ({{.}} #N){{end}}{{end}}
+			/{{.Slug}}/ · {{.Episodes}} {{if .Keep}}of {{.Keep}} {{end}}episodes{{if not .Keep}} (keeping all){{end}} · checked {{ago .LastRun}}{{if .SponsorBlock}} · SponsorBlock{{end}}{{if .Waiting}} · {{.Waiting}} waiting for SponsorBlock{{end}}{{if .Numbered}} · numbered{{with .Series}} ({{.}} #N){{end}}{{end}}
 			{{if .Latest}}<br>Latest: {{.Latest}}{{end}}
 		</div>
 		{{if .LastError}}<p class="error">{{.LastError}}</p>{{end}}

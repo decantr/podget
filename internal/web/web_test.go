@@ -10,7 +10,6 @@ import (
 	"strings"
 	"testing"
 
-	"podget/internal/cut"
 	"podget/internal/fetch"
 	"podget/internal/show"
 	"podget/internal/store"
@@ -29,7 +28,7 @@ func newTestApp(t *testing.T) testApp {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fetcher := fetch.New(feeds, data_dir, filepath.Join(data_dir, "media"), "yt-dlp", cut.Cutter{})
+	fetcher := fetch.New(feeds, fetch.Config{DataDir: data_dir, MediaDir: filepath.Join(data_dir, "media"), Ytdlp: "yt-dlp"})
 	return testApp{handler: New(feeds, fetcher, ""), store: feeds, fetcher: fetcher}
 }
 

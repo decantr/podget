@@ -41,6 +41,7 @@ type feedRow struct {
 	Title    string
 	URL      string
 	Episodes int
+	Waiting  int
 	Latest   string
 	State    string
 }
@@ -103,6 +104,7 @@ func (s *server) renderIndex(w http.ResponseWriter, r *http.Request, status int,
 		}
 		row.Title = show.Title(feed.Name, details.Title, feed.Slug)
 		row.Episodes = len(details.Episodes)
+		row.Waiting = details.Waiting
 		if row.Episodes > 0 {
 			row.Latest = details.Episodes[0].Title
 		}

@@ -2,9 +2,11 @@ package fetch
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -13,13 +15,14 @@ import (
 
 	"podget/internal/cut"
 	"podget/internal/show"
+	"podget/internal/sponsorblock"
 	"podget/internal/store"
 )
 
 func TestPrepareMakesTheFolders(t *testing.T) {
 	data_dir := t.TempDir()
 	media_dir := filepath.Join(t.TempDir(), "podcasts")
-	f := New(nil, data_dir, media_dir, "yt-dlp", cut.Cutter{})
+	f := New(nil, Config{DataDir: data_dir, MediaDir: media_dir, Ytdlp: "yt-dlp"})
 
 	if err := f.Prepare(); err != nil {
 		t.Fatal(err)
@@ -50,8 +53,8 @@ func TestYtdlpArgsEndWithSource(t *testing.T) {
 	if i := slices.Index(args, "--playlist-end"); i < 0 || args[i+1] != "4" {
 		t.Errorf("args = %q, want --playlist-end 4", args)
 	}
-	if !slices.Contains(args, "--sponsorblock-mark") {
-		t.Errorf("args = %q, want --sponsorblock-mark", args)
+	if slices.ContainsFunc(args, func(a string) bool { return strings.HasPrefix(a, "--sponsorblock") }) {
+		t.Errorf("args = %q, want no SponsorBlock flags: podget asks SponsorBlock itself when it publishes", args)
 	}
 }
 
@@ -89,6 +92,11 @@ func TestLogLinesCallsBackPerItem(t *testing.T) {
 // A stand-in for yt-dlp: the script runs in the feed's download folder, like yt-dlp does
 func newFakeFetcher(t *testing.T, script string) (*Fetcher, *store.Store) {
 	t.Helper()
+	return newFakeFetcherWith(t, script, store.Feed{Slug: "show", Name: "The Show", Source: "https://x", Keep: 10}, Config{})
+}
+
+func newFakeFetcherWith(t *testing.T, script string, feed store.Feed, config Config) (*Fetcher, *store.Store) {
+	t.Helper()
 	data_dir := t.TempDir()
 	ytdlp := filepath.Join(t.TempDir(), "yt-dlp")
 	if err := os.WriteFile(ytdlp, []byte("#!/bin/sh\n"+script), 0o755); err != nil {
@@ -98,10 +106,13 @@ func newFakeFetcher(t *testing.T, script string) (*Fetcher, *store.Store) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := feeds.Add(store.Feed{Slug: "show", Name: "The Show", Source: "https://x", Keep: 10}); err != nil {
+	if err := feeds.Add(feed); err != nil {
 		t.Fatal(err)
 	}
-	f := New(feeds, data_dir, filepath.Join(data_dir, "media"), ytdlp, cut.Cutter{})
+	config.DataDir = data_dir
+	config.MediaDir = filepath.Join(data_dir, "media")
+	config.Ytdlp = ytdlp
+	f := New(feeds, config)
 	if err := f.Prepare(); err != nil {
 		t.Fatal(err)
 	}
@@ -196,7 +207,7 @@ func TestSaveCoverKeepsJPEGsOnceAndRefusesOtherTypes(t *testing.T) {
 		w.Write([]byte("image"))
 	}))
 	defer server.Close()
-	f := New(nil, t.TempDir(), t.TempDir(), "yt-dlp", cut.Cutter{})
+	f := New(nil, Config{DataDir: t.TempDir(), MediaDir: t.TempDir(), Ytdlp: "yt-dlp"})
 	jpeg := show.Show{Folder: "The Show", Image: server.URL + "/cover.jpg"}
 
 	if err := f.saveCover(context.Background(), jpeg); err != nil {
@@ -218,5 +229,221 @@ func TestSaveCoverKeepsJPEGsOnceAndRefusesOtherTypes(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(f.MediaDir(), "Other", "Other.jpg")); !os.IsNotExist(err) {
 		t.Error("the PNG was saved as Other.jpg")
+	}
+}
+
+// Answers with the segments in *segments for any video, or 404 when there are none
+func fakeSponsorBlock(t *testing.T, segments *string, requests *int) sponsorblock.Client {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		*requests++
+		if *segments == "" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Write([]byte(*segments))
+	}))
+	t.Cleanup(server.Close)
+	return sponsorblock.Client{BaseURL: server.URL, HTTP: server.Client()}
+}
+
+func newWaitingFetcher(t *testing.T, segments *string, requests *int) *Fetcher {
+	t.Helper()
+	return New(nil, Config{DataDir: t.TempDir(), MediaDir: t.TempDir(), SponsorBlock: fakeSponsorBlock(t, segments, requests), MaxWait: 24 * time.Hour})
+}
+
+func TestNewEpisodeWaitsUntilSegmentsLand(t *testing.T) {
+	segments, requests := "", 0
+	f := newWaitingFetcher(t, &segments, &requests)
+	ready := f.segmentsFor(context.Background(), "show")
+
+	_, before := ready("vid", time.Now())
+	segments = `[{"videoID": "vid", "segments": [{"category": "sponsor", "segment": [1, 2]}]}]`
+	f.asked["vid"] = time.Now().Add(-ask_again)
+	found, after := ready("vid", time.Now())
+
+	if before {
+		t.Error("published before SponsorBlock had any segments")
+	}
+	if !after || len(found) != 1 || found[0].Category != "sponsor" {
+		t.Errorf("after segments landed: %v, ready %v", found, after)
+	}
+}
+
+func TestOldEpisodeWithoutSegmentsPublishesUncut(t *testing.T) {
+	segments, requests := "", 0
+	f := newWaitingFetcher(t, &segments, &requests)
+
+	found, ready := f.segmentsFor(context.Background(), "show")("vid", time.Now().Add(-25*time.Hour))
+
+	if !ready || found != nil {
+		t.Errorf("segments %v, ready %v, want published uncut after the 24 h wait", found, ready)
+	}
+}
+
+func TestSponsorBlockErrorKeepsANewEpisodeWaiting(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "down", http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	f := New(nil, Config{SponsorBlock: sponsorblock.Client{BaseURL: server.URL, HTTP: server.Client()}, MaxWait: 24 * time.Hour})
+	ready := f.segmentsFor(context.Background(), "show")
+
+	_, recent := ready("new", time.Now())
+	_, old := ready("old", time.Now().Add(-25*time.Hour))
+
+	if recent {
+		t.Error("an API error published a new episode uncut")
+	}
+	if !old {
+		t.Error("an API error kept an episode past the 24 h wait from publishing")
+	}
+}
+
+func TestSponsorBlockIsAskedAtMostEveryTenMinutes(t *testing.T) {
+	segments, requests := "", 0
+	f := newWaitingFetcher(t, &segments, &requests)
+	ready := f.segmentsFor(context.Background(), "show")
+
+	for range 5 {
+		ready("vid", time.Now())
+	}
+
+	if requests != 1 {
+		t.Errorf("%d requests for 5 refreshes within 10 minutes, want 1", requests)
+	}
+}
+
+func TestHeldEpisodeIsCutAndPublishedWhenSegmentsLand(t *testing.T) {
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	ffprobe, err := exec.LookPath("ffprobe")
+	if err != nil {
+		t.Skip("ffprobe not installed")
+	}
+	segments, requests := "", 0
+	script := `echo '[download] Downloading item 1 of 1'
+printf '{"id": "vid1", "title": "New", "timestamp": %s, "duration": 5}' "$(date +%s)" > vid1.info.json
+` + ffmpeg + ` -v error -f lavfi -i sine=duration=5 -c:a aac vid1.m4a
+`
+	f, _ := newFakeFetcherWith(t, script, store.Feed{Slug: "show", Name: "The Show", Source: "https://x", SponsorBlock: true}, Config{
+		Cutter:       cut.Cutter{FFmpeg: ffmpeg, FFprobe: ffprobe},
+		SponsorBlock: fakeSponsorBlock(t, &segments, &requests),
+		MaxWait:      24 * time.Hour,
+	})
+
+	f.fetchOne(context.Background(), "show")
+	held, err := show.Read(f.FeedDir("show"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	segments = `[{"videoID": "vid1", "segments": [{"category": "sponsor", "segment": [1, 2]}]}]`
+	f.asked["vid1"] = time.Now().Add(-ask_again)
+	f.publishWaiting(context.Background())
+	published, err := show.Read(f.FeedDir("show"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(held.Episodes) != 0 || held.Waiting != 1 {
+		t.Fatalf("after the fetch: %d episodes, %d waiting, want it held", len(held.Episodes), held.Waiting)
+	}
+	if len(published.Episodes) != 1 || published.Waiting != 0 {
+		t.Fatalf("after segments landed: %d episodes, %d waiting, want it published", len(published.Episodes), published.Waiting)
+	}
+	// A steady tone has no quiet spot, so each cut edge can snap anywhere in its 0.6 s window
+	if d := published.Episodes[0].Duration; d < 3 || d > 4 {
+		t.Errorf("duration %d s, want 3 to 4: the 1 s sponsor segment cut from 5 s", d)
+	}
+}
+
+func TestDeleteWhileClaimedWaitsForTheWorkToStop(t *testing.T) {
+	f, feeds := newFakeFetcher(t, "")
+	if err := os.MkdirAll(f.FeedDir("show"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ctx, _, release, ok := f.claim(context.Background(), "show")
+	if !ok {
+		t.Fatal("claim refused a known feed")
+	}
+
+	if err := feeds.Remove("show"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.DeleteFeed("show"); err != nil {
+		t.Fatal(err)
+	}
+	_, during := os.Stat(f.FeedDir("show"))
+	release()
+	_, after := os.Stat(f.FeedDir("show"))
+
+	if ctx.Err() == nil {
+		t.Error("the delete did not cancel the claimed work")
+	}
+	if during != nil {
+		t.Error("the files were removed while the work was still running")
+	}
+	if !os.IsNotExist(after) {
+		t.Error("the files are still there after the work stopped")
+	}
+}
+
+func TestDeleteDuringPublishWaitingStopsItAndRemovesTheFiles(t *testing.T) {
+	asked := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked <- struct{}{}
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+	f, feeds := newFakeFetcherWith(t, "", store.Feed{Slug: "show", Source: "https://x", SponsorBlock: true}, Config{
+		SponsorBlock: sponsorblock.Client{BaseURL: server.URL, HTTP: server.Client()},
+		MaxWait:      24 * time.Hour,
+	})
+	dir := f.FeedDir("show")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	info := fmt.Sprintf(`{"id": "vid1", "title": "New", "timestamp": %d}`, time.Now().Unix())
+	if err := os.WriteFile(filepath.Join(dir, "vid1.info.json"), []byte(info), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "vid1.m4a"), []byte("audio"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	not_ready := func(string, time.Time) ([]cut.Segment, bool) { return nil, false }
+	if _, err := show.Refresh(dir, show.Options{MediaDir: f.MediaDir(), Slug: "show", Segments: not_ready}); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		f.publishWaiting(context.Background())
+		close(done)
+	}()
+	select {
+	case <-asked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("publishWaiting never asked SponsorBlock about the held episode")
+	}
+
+	if err := feeds.Remove("show"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.DeleteFeed("show"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("publishWaiting did not stop after the feed was deleted")
+	}
+
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Error("the feed's folder is still there after publishWaiting stopped")
 	}
 }

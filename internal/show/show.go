@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -23,6 +24,7 @@ type Show struct {
 	Link        string    `json:"link"`
 	Image       string    `json:"image"`
 	Episodes    []Episode `json:"episodes"`
+	Waiting     int       `json:"waiting"`
 }
 
 type Episode struct {
@@ -82,7 +84,17 @@ type Options struct {
 	Slug     string
 	Numbered bool
 	Series   string
+	// Nil publishes at once; otherwise an episode is held until it returns ready, then cut with the segments it returns
+	Segments func(id string, published time.Time) (segments []cut.Segment, ready bool)
 }
+
+type episodeState int
+
+const (
+	not_ready episodeState = iota
+	waiting
+	listed
+)
 
 const (
 	show_file     = "show.json"
@@ -105,9 +117,12 @@ func Refresh(dir string, o Options) (Show, error) {
 		if filepath.Base(path) == playlist_info {
 			continue
 		}
-		episode, ok := readEpisode(dir, path, o, show.Folder)
-		if ok {
+		episode, state := readEpisode(dir, path, o, show.Folder)
+		switch state {
+		case listed:
 			show.Episodes = append(show.Episodes, episode)
+		case waiting:
+			show.Waiting++
 		}
 	}
 
@@ -181,11 +196,11 @@ func pickCover(thumbnails []thumbnail) string {
 }
 
 // An episode counts only once its audio is complete, so half-downloaded files stay out of the feed
-func readEpisode(dir string, info_path string, o Options, folder string) (Episode, bool) {
+func readEpisode(dir string, info_path string, o Options, folder string) (Episode, episodeState) {
 	var info videoInfo
 	data, err := os.ReadFile(info_path)
 	if err != nil || json.Unmarshal(data, &info) != nil || info.ID == "" {
-		return Episode{}, false
+		return Episode{}, not_ready
 	}
 	path := filepath.Join(dir, info.ID+MediaExt)
 	if info.File != "" {
@@ -193,16 +208,27 @@ func readEpisode(dir string, info_path string, o Options, folder string) (Episod
 	}
 	stat, err := os.Stat(path)
 	if err != nil {
-		return Episode{}, false
+		return Episode{}, not_ready
 	}
 	published := publishedAt(info, stat.ModTime())
+
+	if info.File == "" && !info.Cut && o.Segments != nil {
+		segments, ready := o.Segments(info.ID, published)
+		if !ready {
+			if len(data) > compact_limit {
+				compactInfo(info_path, info)
+			}
+			return Episode{}, waiting
+		}
+		info.SponsorBlock = segments
+	}
 
 	changed := false
 	if len(info.SponsorBlock) > 0 && !info.Cut && o.Remove != nil {
 		length, err := o.Remove(path, info.SponsorBlock, info.Duration)
 		if err != nil {
 			log.Printf("%s: %s: cutting SponsorBlock segments, will retry: %v", o.Slug, info.ID, err)
-			return Episode{}, false
+			return Episode{}, not_ready
 		}
 		info.Length = length
 		info.Cut = true
@@ -213,7 +239,7 @@ func readEpisode(dir string, info_path string, o Options, folder string) (Episod
 		if err != nil {
 			log.Printf("%s: %s: moving to %s, will retry: %v", o.Slug, info.ID, o.MediaDir, err)
 			compactInfo(info_path, info)
-			return Episode{}, false
+			return Episode{}, not_ready
 		}
 		info.File = file
 		path = filepath.Join(o.MediaDir, file)
@@ -223,7 +249,7 @@ func readEpisode(dir string, info_path string, o Options, folder string) (Episod
 		compactInfo(info_path, info)
 	}
 	if stat, err = os.Stat(path); err != nil {
-		return Episode{}, false
+		return Episode{}, not_ready
 	}
 
 	episode := Episode{
@@ -233,14 +259,14 @@ func readEpisode(dir string, info_path string, o Options, folder string) (Episod
 		Link:        info.WebpageURL,
 		Image:       info.Thumbnail,
 		Published:   published,
-		Duration:    int(episodeLength(info)),
+		Duration:    int(math.Round(episodeLength(info))),
 		File:        info.File,
 		Size:        stat.Size(),
 	}
 	if o.Numbered {
 		episode.Number, _ = naming.Number(info.Title, o.Series)
 	}
-	return episode, true
+	return episode, listed
 }
 
 // Returns the path relative to the media folder; a name already taken by another episode gets the video ID added
