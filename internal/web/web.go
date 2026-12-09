@@ -62,7 +62,8 @@ func New(feeds *store.Store, fetcher *fetch.Fetcher, base_url string) http.Handl
 	mux.HandleFunc("POST /feeds/{slug}/delete", s.handleDelete)
 	mux.HandleFunc("GET /{slug}/feed.xml", s.handleFeed)
 	mux.HandleFunc("GET /{slug}/{file}", s.handleMedia)
-	return logRequests(mux)
+	// No login, so any web page could otherwise post a form here from a tailnet browser
+	return logRequests(http.NewCrossOriginProtection().Handler(mux))
 }
 
 // Behind a reverse proxy the request host is the public name, so feeds need no configured URL
@@ -93,7 +94,6 @@ func (s *server) renderIndex(w http.ResponseWriter, r *http.Request, status int,
 	for _, feed := range s.store.List() {
 		row := feedRow{
 			Feed:  feed,
-			Title: feed.Slug,
 			URL:   base + "/" + feed.Slug + "/feed.xml",
 			State: s.fetcher.State(feed.Slug),
 		}
@@ -101,11 +101,7 @@ func (s *server) renderIndex(w http.ResponseWriter, r *http.Request, status int,
 		if err != nil {
 			log.Printf("%s: reading show: %v", feed.Slug, err)
 		}
-		if feed.Name != "" {
-			row.Title = feed.Name
-		} else if details.Title != "" {
-			row.Title = details.Title
-		}
+		row.Title = show.Title(feed.Name, details.Title, feed.Slug)
 		row.Episodes = len(details.Episodes)
 		if row.Episodes > 0 {
 			row.Latest = details.Episodes[0].Title
@@ -220,18 +216,16 @@ func (s *server) handleFeed(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	if feed.Name != "" {
-		details.Title = feed.Name
-	}
+	details.Title = show.Title(feed.Name, details.Title, slug)
 	w.Header().Set("Content-Type", "application/rss+xml; charset=utf-8")
-	if err := rss.Write(w, slug, details, s.baseURL(r)+"/"+slug); err != nil {
+	if err := rss.Write(w, details, s.baseURL(r)+"/"+slug); err != nil {
 		log.Printf("%s: writing feed: %v", slug, err)
 	}
 }
 
 func (s *server) handleMedia(w http.ResponseWriter, r *http.Request) {
 	slug := r.PathValue("slug")
-	id, is_audio := strings.CutSuffix(r.PathValue("file"), ".m4a")
+	id, is_audio := strings.CutSuffix(r.PathValue("file"), show.MediaExt)
 	if _, ok := s.store.Get(slug); !ok || !is_audio {
 		http.NotFound(w, r)
 		return
@@ -246,7 +240,7 @@ func (s *server) handleMedia(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	w.Header().Set("Content-Type", "audio/mp4")
+	w.Header().Set("Content-Type", show.MediaType)
 	http.ServeFile(w, r, filepath.Join(s.fetcher.MediaDir(), details.Episodes[index].File))
 }
 

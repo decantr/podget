@@ -55,7 +55,6 @@ func CleanTitle(title string, series string) string {
 	return cleaned
 }
 
-// Numbered shows: "0081 - Title.m4a"; others: "2026-12-04 - Title.m4a"
 func FileName(title string, published time.Time, numbered bool, series string, ext string) string {
 	if numbered {
 		if number, ok := Number(title, series); ok {

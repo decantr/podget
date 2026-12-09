@@ -40,7 +40,7 @@ func TestWriteFeed(t *testing.T) {
 	}
 	var out bytes.Buffer
 
-	if err := Write(&out, "ab", s, "https://pod.example.ts.net/ab"); err != nil {
+	if err := Write(&out, s, "https://pod.example.ts.net/ab"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -66,21 +66,5 @@ func TestWriteFeed(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), `xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"`) {
 		t.Error("missing itunes namespace")
-	}
-}
-
-func TestWriteFeedUsesSlugWithoutChannelInfo(t *testing.T) {
-	var out bytes.Buffer
-
-	if err := Write(&out, "ab", show.Show{}, "https://pod.example.ts.net/ab"); err != nil {
-		t.Fatal(err)
-	}
-
-	var feed parsedFeed
-	if err := xml.Unmarshal(out.Bytes(), &feed); err != nil {
-		t.Fatal(err)
-	}
-	if feed.Channel.Title != "ab" {
-		t.Errorf("title = %q, want ab", feed.Channel.Title)
 	}
 }

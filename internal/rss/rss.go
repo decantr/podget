@@ -56,17 +56,13 @@ type rssEnclosure struct {
 }
 
 // base_url is where this feed's folder is served, e.g. https://pod.example.ts.net/foo
-func Write(w io.Writer, slug string, s show.Show, base_url string) error {
-	title := s.Title
-	if title == "" {
-		title = slug
-	}
+func Write(w io.Writer, s show.Show, base_url string) error {
 	link := s.Link
 	if link == "" {
 		link = base_url + "/"
 	}
 	channel := rssChannel{
-		Title:       title,
+		Title:       s.Title,
 		Link:        link,
 		Description: s.Description,
 		Author:      s.Title,
@@ -82,9 +78,9 @@ func Write(w io.Writer, slug string, s show.Show, base_url string) error {
 			GUID:        rssGUID{IsPermaLink: "false", Value: "youtube:" + e.ID},
 			PubDate:     e.Published.UTC().Format(time.RFC1123Z),
 			Enclosure: rssEnclosure{
-				URL:    base_url + "/" + url.PathEscape(e.ID) + ".m4a",
+				URL:    base_url + "/" + url.PathEscape(e.ID) + show.MediaExt,
 				Length: e.Size,
-				Type:   "audio/mp4",
+				Type:   show.MediaType,
 			},
 			Duration: e.Duration,
 			Episode:  e.Number,

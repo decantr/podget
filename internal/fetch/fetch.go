@@ -264,6 +264,7 @@ func (f *Fetcher) download(ctx context.Context, feed store.Feed) error {
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start yt-dlp: %w", err)
 	}
+	// yt-dlp starts the next item only after the last one is fully processed, so that is when the feed can grow
 	last_error := logLines(feed.Slug, pipe, func() {
 		if _, err := show.Refresh(dir, f.options(ctx, feed)); err != nil {
 			log.Printf("%s: updating feed: %v", feed.Slug, err)
@@ -282,7 +283,6 @@ func (f *Fetcher) download(ctx context.Context, feed store.Feed) error {
 	return err
 }
 
-// yt-dlp starts the next item only after the last one is fully processed, so that is when the feed can grow
 func (f *Fetcher) options(ctx context.Context, feed store.Feed) show.Options {
 	return show.Options{
 		Keep:     feed.Keep,

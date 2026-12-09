@@ -87,14 +87,15 @@ type Options struct {
 const (
 	show_file     = "show.json"
 	playlist_info = ChannelInfo + ".info.json"
-	media_ext     = ".m4a"
+	MediaExt      = ".m4a"
+	MediaType     = "audio/mp4"
 	compact_limit = 64 * 1024
 )
 
-// Rebuilds show.json from yt-dlp's info files, moves finished episodes into the media folder and deletes episodes past the keep limit; keep 0 keeps all
+// Keep 0 keeps every episode
 func Refresh(dir string, o Options) (Show, error) {
 	show := readPlaylistInfo(filepath.Join(dir, playlist_info))
-	show.Folder = naming.Safe(firstNonEmpty(o.Name, show.Title, o.Slug))
+	show.Folder = naming.Safe(Title(o.Name, show.Title, o.Slug))
 
 	info_files, err := filepath.Glob(filepath.Join(dir, "*.info.json"))
 	if err != nil {
@@ -186,7 +187,7 @@ func readEpisode(dir string, info_path string, o Options, folder string) (Episod
 	if err != nil || json.Unmarshal(data, &info) != nil || info.ID == "" {
 		return Episode{}, false
 	}
-	path := filepath.Join(dir, info.ID+media_ext)
+	path := filepath.Join(dir, info.ID+MediaExt)
 	if info.File != "" {
 		path = filepath.Join(o.MediaDir, info.File)
 	}
@@ -200,7 +201,7 @@ func readEpisode(dir string, info_path string, o Options, folder string) (Episod
 	if len(info.SponsorBlock) > 0 && !info.Cut && o.Remove != nil {
 		length, err := o.Remove(path, info.SponsorBlock, info.Duration)
 		if err != nil {
-			log.Printf("%s: cutting SponsorBlock segments, will retry: %v", info.ID, err)
+			log.Printf("%s: %s: cutting SponsorBlock segments, will retry: %v", o.Slug, info.ID, err)
 			return Episode{}, false
 		}
 		info.Length = length
@@ -208,9 +209,9 @@ func readEpisode(dir string, info_path string, o Options, folder string) (Episod
 		changed = true
 	}
 	if info.File == "" {
-		file, err := moveToMedia(path, o, folder, info.ID, naming.FileName(info.Title, published, o.Numbered, o.Series, media_ext))
+		file, err := moveToMedia(path, o, folder, info.ID, naming.FileName(info.Title, published, o.Numbered, o.Series, MediaExt))
 		if err != nil {
-			log.Printf("%s: moving to %s, will retry: %v", info.ID, o.MediaDir, err)
+			log.Printf("%s: %s: moving to %s, will retry: %v", o.Slug, info.ID, o.MediaDir, err)
 			compactInfo(info_path, info)
 			return Episode{}, false
 		}
@@ -284,6 +285,11 @@ func moveFile(from string, to string) error {
 		return err
 	}
 	return os.Remove(from)
+}
+
+// A feed's own name wins over the channel's, so a show can be renamed
+func Title(name string, channel string, slug string) string {
+	return firstNonEmpty(name, channel, slug)
 }
 
 func firstNonEmpty(values ...string) string {

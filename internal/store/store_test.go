@@ -50,6 +50,7 @@ func TestStoreRejectsDuplicateAndBadFeeds(t *testing.T) {
 		{Slug: "-x", Source: "x", Keep: 5},
 		{Slug: "bar", Source: "", Keep: 5},
 		{Slug: "bar", Source: "x", Keep: -1},
+		{Slug: "bar", Source: "x", Keep: 1, Series: "a'b"},
 	} {
 		if err := s.Add(bad); err == nil {
 			t.Errorf("add(%+v) succeeded, want an error", bad)

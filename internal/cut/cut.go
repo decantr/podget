@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -56,7 +57,7 @@ func (c Cutter) Remove(ctx context.Context, path string, segments []Segment, unc
 	}
 	parts := Keep(removed, duration)
 	if len(parts) == 0 {
-		return duration, false, fmt.Errorf("cuts would remove the whole episode")
+		return duration, false, errors.New("cuts would remove the whole episode")
 	}
 	if err := c.write(ctx, path, parts, duration); err != nil {
 		return duration, false, err
@@ -65,7 +66,7 @@ func (c Cutter) Remove(ctx context.Context, path string, segments []Segment, unc
 	return after, true, err
 }
 
-// Merges overlapping segments, and stretches ones near either end to that end so no sliver is left
+// Segments near either end stretch to it, so no sliver of audio is left
 func Merge(segments []Segment, duration float64) []Segment {
 	sorted := slices.Clone(segments)
 	slices.SortFunc(sorted, func(a, b Segment) int { return cmp.Compare(a.Start, b.Start) })

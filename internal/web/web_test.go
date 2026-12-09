@@ -1,6 +1,7 @@
 package web
 
 import (
+	"encoding/xml"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -35,7 +36,12 @@ func newTestApp(t *testing.T) testApp {
 // Adds a feed with one downloaded episode, abc.m4a
 func (a testApp) addFeedWithEpisode(t *testing.T, slug string) string {
 	t.Helper()
-	if err := a.store.Add(store.Feed{Slug: slug, Source: "https://x", Keep: 1}); err != nil {
+	return a.addNamedFeedWithEpisode(t, slug, "")
+}
+
+func (a testApp) addNamedFeedWithEpisode(t *testing.T, slug string, name string) string {
+	t.Helper()
+	if err := a.store.Add(store.Feed{Slug: slug, Name: name, Source: "https://x", Keep: 1}); err != nil {
 		t.Fatal(err)
 	}
 	dir := a.fetcher.FeedDir(slug)
@@ -52,7 +58,7 @@ func (a testApp) addFeedWithEpisode(t *testing.T, slug string) string {
 			t.Fatal(err)
 		}
 	}
-	if _, err := show.Refresh(dir, show.Options{Keep: 1, MediaDir: a.fetcher.MediaDir(), Slug: slug}); err != nil {
+	if _, err := show.Refresh(dir, show.Options{Keep: 1, MediaDir: a.fetcher.MediaDir(), Name: name, Slug: slug}); err != nil {
 		t.Fatal(err)
 	}
 	return dir
@@ -64,23 +70,6 @@ func postForm(handler http.Handler, path string, form url.Values) *httptest.Resp
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
 	return response
-}
-
-func TestAddFeedQueuesFetch(t *testing.T) {
-	app := newTestApp(t)
-
-	response := postForm(app.handler, "/feeds", url.Values{"name": {" Foo "}, "source": {"https://www.youtube.com/@foo"}, "keep": {"3"}})
-
-	if response.Code != http.StatusSeeOther {
-		t.Fatalf("status = %d, body %s", response.Code, response.Body)
-	}
-	feed, ok := app.store.Get("foo")
-	if !ok || feed.Keep != 3 {
-		t.Fatalf("feed = %+v, found %v", feed, ok)
-	}
-	if app.fetcher.State("foo") != "queued" {
-		t.Errorf("state = %q, want queued", app.fetcher.State("foo"))
-	}
 }
 
 func TestAddFeedRejectsNonHTTPSource(t *testing.T) {
@@ -100,7 +89,8 @@ func TestFeedURLsUseForwardedHost(t *testing.T) {
 	app := newTestApp(t)
 	app.addFeedWithEpisode(t, "foo")
 	request := httptest.NewRequest("GET", "/foo/feed.xml", nil)
-	request.Host = "pod.example.ts.net"
+	request.Host = "127.0.0.1:8080"
+	request.Header.Set("X-Forwarded-Host", "pod.example.ts.net")
 	request.Header.Set("X-Forwarded-Proto", "https")
 	response := httptest.NewRecorder()
 
@@ -133,6 +123,9 @@ func TestMediaServesOnlyAudio(t *testing.T) {
 func TestDeleteFeedRemovesFiles(t *testing.T) {
 	app := newTestApp(t)
 	dir := app.addFeedWithEpisode(t, "foo")
+	if err := os.WriteFile(filepath.Join(app.fetcher.MediaDir(), "foo", "foo.jpg"), []byte("cover"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	response := postForm(app.handler, "/feeds/foo/delete", nil)
 
@@ -147,10 +140,17 @@ func TestDeleteFeedRemovesFiles(t *testing.T) {
 	}
 }
 
-func TestAddFeedTakesAnyName(t *testing.T) {
+func TestAddFeedSavesEveryField(t *testing.T) {
 	app := newTestApp(t)
 
-	response := postForm(app.handler, "/feeds", url.Values{"name": {"In Deep Geek"}, "source": {"https://www.youtube.com/@InDeepGeek"}, "keep": {"0"}})
+	response := postForm(app.handler, "/feeds", url.Values{
+		"name":         {" In Deep Geek "},
+		"source":       {"https://www.youtube.com/@InDeepGeek"},
+		"keep":         {"0"},
+		"sponsorblock": {"on"},
+		"numbered":     {"on"},
+		"series":       {" Standup "},
+	})
 
 	if response.Code != http.StatusSeeOther {
 		t.Fatalf("status = %d, body %s", response.Code, response.Body)
@@ -159,18 +159,38 @@ func TestAddFeedTakesAnyName(t *testing.T) {
 	if !ok {
 		t.Fatalf("no feed at in-deep-geek, have %+v", app.store.List())
 	}
-	if feed.Name != "In Deep Geek" || feed.Keep != 0 {
-		t.Errorf("feed = %+v, want the name kept and keep 0", feed)
+	want := store.Feed{
+		Slug:         "in-deep-geek",
+		Name:         "In Deep Geek",
+		Source:       "https://www.youtube.com/@InDeepGeek/videos",
+		Keep:         0,
+		SponsorBlock: true,
+		Numbered:     true,
+		Series:       "Standup",
+		Added:        feed.Added,
+	}
+	if feed != want {
+		t.Errorf("feed = %+v\nwant   %+v", feed, want)
 	}
 }
 
-func TestAddFeedNamesFromHandle(t *testing.T) {
+func TestAddFeedWithOnlySourceUsesDefaults(t *testing.T) {
 	app := newTestApp(t)
 
-	postForm(app.handler, "/feeds", url.Values{"source": {"https://www.youtube.com/@InDeepGeek/videos"}})
+	response := postForm(app.handler, "/feeds", url.Values{"source": {"https://www.youtube.com/@InDeepGeek/videos"}})
 
-	if _, ok := app.store.Get("indeepgeek"); !ok {
+	if response.Code != http.StatusSeeOther {
+		t.Fatalf("status = %d, body %s", response.Code, response.Body)
+	}
+	feed, ok := app.store.Get("indeepgeek")
+	if !ok {
 		t.Fatalf("no feed at indeepgeek, have %+v", app.store.List())
+	}
+	if feed.Keep != 10 || feed.SponsorBlock || feed.Numbered {
+		t.Errorf("feed = %+v, want keep 10 and both options off when the form leaves them out", feed)
+	}
+	if app.fetcher.State("indeepgeek") != "queued" {
+		t.Errorf("state = %q, want the new feed queued", app.fetcher.State("indeepgeek"))
 	}
 }
 
@@ -180,8 +200,12 @@ func TestAddFeedRejectsTakenName(t *testing.T) {
 
 	response := postForm(app.handler, "/feeds", url.Values{"name": {"Show!"}, "source": {"https://www.youtube.com/@b"}})
 
-	if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "/show/ already exists") {
-		t.Errorf("status = %d, want 400 naming /show/", response.Code)
+	if response.Code != http.StatusBadRequest {
+		t.Errorf("status = %d, want 400", response.Code)
+	}
+	feeds := app.store.List()
+	if len(feeds) != 1 || feeds[0].Source != "https://www.youtube.com/@a/videos" {
+		t.Errorf("feeds = %+v, want only the first one", feeds)
 	}
 }
 
@@ -227,5 +251,67 @@ func TestUpAnswersOK(t *testing.T) {
 
 	if response.Code != http.StatusOK {
 		t.Errorf("GET /up = %d, want 200", response.Code)
+	}
+}
+
+func TestCrossSitePostIsRefused(t *testing.T) {
+	app := newTestApp(t)
+	app.addFeedWithEpisode(t, "foo")
+	request := httptest.NewRequest("POST", "/feeds/foo/delete", nil)
+	request.Host = "pod.example.ts.net"
+	request.Header.Set("Origin", "https://evil.example")
+	request.Header.Set("Sec-Fetch-Site", "cross-site")
+	response := httptest.NewRecorder()
+
+	app.handler.ServeHTTP(response, request)
+
+	if response.Code != http.StatusForbidden {
+		t.Errorf("status = %d, want 403", response.Code)
+	}
+	if _, ok := app.store.Get("foo"); !ok {
+		t.Error("a cross-site form deleted the feed")
+	}
+}
+
+func feedTitle(t *testing.T, handler http.Handler, slug string) string {
+	t.Helper()
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest("GET", "/"+slug+"/feed.xml", nil))
+	var feed struct {
+		Channel struct {
+			Title string `xml:"title"`
+		} `xml:"channel"`
+	}
+	if err := xml.Unmarshal(response.Body.Bytes(), &feed); err != nil {
+		t.Fatalf("feed is not valid XML: %v\n%s", err, response.Body)
+	}
+	return feed.Channel.Title
+}
+
+func TestFeedTitleIsTheNameElseTheSlug(t *testing.T) {
+	app := newTestApp(t)
+	app.addNamedFeedWithEpisode(t, "named", "My Show")
+	app.addFeedWithEpisode(t, "plain")
+
+	if got := feedTitle(t, app.handler, "named"); got != "My Show" {
+		t.Errorf("named feed title = %q, want My Show", got)
+	}
+	if got := feedTitle(t, app.handler, "plain"); got != "plain" {
+		t.Errorf("feed without a name or channel info = %q, want the slug", got)
+	}
+}
+
+func TestRefreshQueuesAKnownFeed(t *testing.T) {
+	app := newTestApp(t)
+	app.addFeedWithEpisode(t, "foo")
+
+	known := postForm(app.handler, "/feeds/foo/refresh", nil)
+	unknown := postForm(app.handler, "/feeds/bar/refresh", nil)
+
+	if known.Code != http.StatusSeeOther || app.fetcher.State("foo") != "queued" {
+		t.Errorf("known feed: status %d, state %q, want 303 and queued", known.Code, app.fetcher.State("foo"))
+	}
+	if unknown.Code != http.StatusNotFound {
+		t.Errorf("unknown feed: status %d, want 404", unknown.Code)
 	}
 }

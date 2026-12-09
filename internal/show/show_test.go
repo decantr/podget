@@ -36,11 +36,12 @@ func addVideo(t *testing.T, dir string, id string, timestamp int64, with_audio b
 
 func TestRefreshShowKeepsNewestAndDeletesTheRest(t *testing.T) {
 	dir := t.TempDir()
+	media := t.TempDir()
 	addVideo(t, dir, "old", 1_000, true)
 	addVideo(t, dir, "mid", 2_000, true)
 	addVideo(t, dir, "new", 3_000, true)
 
-	show, err := Refresh(dir, Options{Keep: 2, MediaDir: dir})
+	show, err := Refresh(dir, Options{Keep: 2, MediaDir: media, Slug: "show"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,10 +49,17 @@ func TestRefreshShowKeepsNewestAndDeletesTheRest(t *testing.T) {
 	if len(show.Episodes) != 2 || show.Episodes[0].ID != "new" || show.Episodes[1].ID != "mid" {
 		t.Fatalf("episodes = %+v, want new then mid", show.Episodes)
 	}
-	for _, name := range []string{"old.info.json", filepath.Join(show.Folder, "1970-01-01 - Episode old.m4a")} {
-		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
-			t.Errorf("%s still exists", name)
-		}
+	if _, err := os.Stat(filepath.Join(dir, "old.info.json")); !os.IsNotExist(err) {
+		t.Error("old.info.json still exists")
+	}
+	files, err := filepath.Glob(filepath.Join(media, "show", "*.m4a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	kept := []string{filepath.Join(media, show.Episodes[0].File), filepath.Join(media, show.Episodes[1].File)}
+	slices.Sort(kept)
+	if !slices.Equal(files, kept) {
+		t.Errorf("media folder has %q, want only the kept episodes %q", files, kept)
 	}
 	saved, err := Read(dir)
 	if err != nil || len(saved.Episodes) != 2 {
@@ -224,9 +232,6 @@ func TestRefreshMovesEpisodesIntoTheShowFolder(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "a.m4a")); !os.IsNotExist(err) {
 		t.Error("a.m4a is still in the download folder")
 	}
-	if _, err := os.Stat(filepath.Join(media, "The Standup", "2026-12-04 - Bonus - Q&A.m4a")); !os.IsNotExist(err) {
-		t.Error("the episode past the keep limit was moved but not deleted")
-	}
 
 	again, err := Refresh(dir, options)
 	if err != nil || len(again.Episodes) != 1 || again.Episodes[0].File != kept.File {
@@ -254,5 +259,17 @@ func TestRefreshAddsTheIDWhenANameIsTaken(t *testing.T) {
 	want := []string{filepath.Join("same", "2026-12-04 - Same (x2).m4a"), filepath.Join("same", "2026-12-04 - Same.m4a")}
 	if !slices.Equal(files, want) {
 		t.Errorf("files = %q", files)
+	}
+}
+
+func TestTitlePrefersNameThenChannelThenSlug(t *testing.T) {
+	for _, c := range []struct{ name, channel, slug, want string }{
+		{"My Name", "Channel", "slug", "My Name"},
+		{" ", "Channel", "slug", "Channel"},
+		{"", "", "slug", "slug"},
+	} {
+		if got := Title(c.name, c.channel, c.slug); got != c.want {
+			t.Errorf("Title(%q, %q, %q) = %q, want %q", c.name, c.channel, c.slug, got, c.want)
+		}
 	}
 }
