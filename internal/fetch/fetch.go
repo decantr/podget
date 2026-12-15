@@ -418,23 +418,25 @@ func lastLine(s string) string {
 type answer struct {
 	at       time.Time
 	segments []cut.Segment
+	final    bool
 }
 
-// A retry within ask_again, such as after a failed cut, reuses the last answer instead of asking again
+// A retry within ask_again, such as after a failed cut, reuses the last answer; the deadline still gets one last ask
 func (f *Fetcher) segmentsFor(ctx context.Context, slug string) func(string, time.Time) ([]cut.Segment, bool) {
 	return func(id string, published time.Time) ([]cut.Segment, bool) {
 		out_of_time := time.Since(published) >= f.max_wait
 		f.mu.Lock()
-		last, seen := f.asked[id]
+		last := f.asked[id]
 		f.mu.Unlock()
 
-		if !seen || time.Since(last.at) >= ask_again {
+		last_chance := out_of_time && len(last.segments) == 0 && !last.final
+		if time.Since(last.at) >= ask_again || last_chance {
 			segments, err := f.sponsor.Segments(ctx, id)
 			if err != nil {
 				log.Printf("%s: %s: asking SponsorBlock: %v", slug, id, err)
 				segments = last.segments
 			}
-			last = answer{at: time.Now(), segments: segments}
+			last = answer{at: time.Now(), segments: segments, final: out_of_time}
 			f.mu.Lock()
 			f.asked[id] = last
 			for other, old := range f.asked {
@@ -443,9 +445,10 @@ func (f *Fetcher) segmentsFor(ctx context.Context, slug string) func(string, tim
 				}
 			}
 			f.mu.Unlock()
-			if len(segments) == 0 && out_of_time {
-				log.Printf("%s: %s: no SponsorBlock segments after %s, publishing uncut", slug, id, f.max_wait)
-			}
+		}
+
+		if len(last.segments) == 0 && out_of_time {
+			log.Printf("%s: %s: no SponsorBlock segments after %s, publishing uncut", slug, id, f.max_wait)
 		}
 		return last.segments, len(last.segments) > 0 || out_of_time
 	}

@@ -517,12 +517,50 @@ func TestAFailedReAskKeepsTheLastSegments(t *testing.T) {
 	f := New(nil, Config{SponsorBlock: sponsorblock.Client{BaseURL: server.URL, HTTP: server.Client()}, MaxWait: 24 * time.Hour})
 	ready := f.segmentsFor(context.Background(), "show")
 	first, _ := ready("vid", time.Now())
-	f.asked["vid"] = answer{at: time.Now().Add(-ask_again), segments: first}
+	stored := f.asked["vid"]
+	stored.at = time.Now().Add(-ask_again)
+	f.asked["vid"] = stored
 	failing = true
 
 	again, still_ready := ready("vid", time.Now())
 
 	if len(first) != 1 || !slices.Equal(again, first) || !still_ready {
 		t.Errorf("after a failed re-ask: %v, ready %v; want the last segments %v and still ready", again, still_ready, first)
+	}
+}
+
+func TestTheDeadlineAsksOnceMoreBeforePublishingUncut(t *testing.T) {
+	segments, requests := `[{"videoID": "vid", "segments": [{"category": "sponsor", "segment": [1, 2]}]}]`, 0
+	f := newWaitingFetcher(t, &segments, &requests)
+	f.asked["vid"] = answer{at: time.Now().Add(-time.Minute)}
+	ready := f.segmentsFor(context.Background(), "show")
+	day_old := time.Now().Add(-25 * time.Hour)
+
+	found, published := ready("vid", day_old)
+	ready("vid", day_old)
+
+	if !published || len(found) != 1 {
+		t.Errorf("at the deadline got %v, ready %v; want the segments that landed since the last empty answer", found, published)
+	}
+	if requests != 1 {
+		t.Errorf("%d requests, want exactly one last ask at the deadline", requests)
+	}
+}
+
+func TestTheLastAskAtTheDeadlineHappensOnce(t *testing.T) {
+	segments, requests := "", 0
+	f := newWaitingFetcher(t, &segments, &requests)
+	f.asked["vid"] = answer{at: time.Now().Add(-time.Minute)}
+	ready := f.segmentsFor(context.Background(), "show")
+	day_old := time.Now().Add(-25 * time.Hour)
+
+	for range 3 {
+		if _, published := ready("vid", day_old); !published {
+			t.Fatal("an episode past the deadline was not published")
+		}
+	}
+
+	if requests != 1 {
+		t.Errorf("%d requests while a failing publish is retried, want 1 last ask", requests)
 	}
 }
