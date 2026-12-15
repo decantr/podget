@@ -58,7 +58,7 @@ type Fetcher struct {
 	pending map[string]bool
 	running string
 	cancel  context.CancelFunc
-	asked   map[string]time.Time
+	asked   map[string]answer
 }
 
 func New(s *store.Store, c Config) *Fetcher {
@@ -72,7 +72,7 @@ func New(s *store.Store, c Config) *Fetcher {
 		max_wait:  c.MaxWait,
 		queue:     make(chan string, 256),
 		pending:   map[string]bool{},
-		asked:     map[string]time.Time{},
+		asked:     map[string]answer{},
 	}
 }
 
@@ -413,33 +413,34 @@ func lastLine(s string) string {
 	return lines[len(lines)-1]
 }
 
+type answer struct {
+	at       time.Time
+	segments []cut.Segment
+}
+
+// A retry within ask_again, such as after a failed cut, reuses the last answer instead of asking again
 func (f *Fetcher) segmentsFor(ctx context.Context, slug string) func(string, time.Time) ([]cut.Segment, bool) {
 	return func(id string, published time.Time) ([]cut.Segment, bool) {
 		out_of_time := time.Since(published) >= f.max_wait
 		f.mu.Lock()
-		last := f.asked[id]
+		last, seen := f.asked[id]
 		f.mu.Unlock()
-		if !out_of_time && time.Since(last) < ask_again {
-			return nil, false
-		}
 
-		segments, err := f.sponsor.Segments(ctx, id)
-		f.mu.Lock()
-		f.asked[id] = time.Now()
-		f.mu.Unlock()
-		if err != nil {
-			log.Printf("%s: %s: asking SponsorBlock: %v", slug, id, err)
-		}
-		ready := len(segments) > 0 || out_of_time
-		if ready {
+		if !seen || time.Since(last.at) >= ask_again {
+			segments, err := f.sponsor.Segments(ctx, id)
+			if err != nil {
+				log.Printf("%s: %s: asking SponsorBlock: %v", slug, id, err)
+				segments = last.segments
+			}
+			last = answer{at: time.Now(), segments: segments}
 			f.mu.Lock()
-			delete(f.asked, id)
+			f.asked[id] = last
 			f.mu.Unlock()
-			if len(segments) == 0 {
+			if len(segments) == 0 && out_of_time {
 				log.Printf("%s: %s: no SponsorBlock segments after %s, publishing uncut", slug, id, f.max_wait)
 			}
 		}
-		return segments, ready
+		return last.segments, len(last.segments) > 0 || out_of_time
 	}
 }
 

@@ -232,7 +232,6 @@ func TestSaveCoverKeepsJPEGsOnceAndRefusesOtherTypes(t *testing.T) {
 	}
 }
 
-// Answers with the segments in *segments for any video, or 404 when there are none
 func fakeSponsorBlock(t *testing.T, segments *string, requests *int) sponsorblock.Client {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -259,7 +258,7 @@ func TestNewEpisodeWaitsUntilSegmentsLand(t *testing.T) {
 
 	_, before := ready("vid", time.Now())
 	segments = `[{"videoID": "vid", "segments": [{"category": "sponsor", "segment": [1, 2]}]}]`
-	f.asked["vid"] = time.Now().Add(-ask_again)
+	f.asked["vid"] = answer{at: time.Now().Add(-ask_again)}
 	found, after := ready("vid", time.Now())
 
 	if before {
@@ -340,7 +339,7 @@ printf '{"id": "vid1", "title": "New", "timestamp": %s, "duration": 5}' "$(date 
 		t.Fatal(err)
 	}
 	segments = `[{"videoID": "vid1", "segments": [{"category": "sponsor", "segment": [1, 2]}]}]`
-	f.asked["vid1"] = time.Now().Add(-ask_again)
+	f.asked["vid1"] = answer{at: time.Now().Add(-ask_again)}
 	f.publishWaiting(context.Background())
 	published, err := show.Read(f.FeedDir("show"))
 	if err != nil {
@@ -390,21 +389,8 @@ func TestDeleteWhileClaimedWaitsForTheWorkToStop(t *testing.T) {
 	}
 }
 
-func TestDeleteDuringPublishWaitingStopsItAndRemovesTheFiles(t *testing.T) {
-	asked := make(chan struct{}, 1)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		asked <- struct{}{}
-		select {
-		case <-r.Context().Done():
-		case <-time.After(5 * time.Second):
-		}
-		http.NotFound(w, r)
-	}))
-	defer server.Close()
-	f, feeds := newFakeFetcherWith(t, "", store.Feed{Slug: "show", Source: "https://x", SponsorBlock: true}, Config{
-		SponsorBlock: sponsorblock.Client{BaseURL: server.URL, HTTP: server.Client()},
-		MaxWait:      24 * time.Hour,
-	})
+func addHeldEpisode(t *testing.T, f *Fetcher) string {
+	t.Helper()
 	dir := f.FeedDir("show")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
@@ -420,6 +406,25 @@ func TestDeleteDuringPublishWaitingStopsItAndRemovesTheFiles(t *testing.T) {
 	if _, err := show.Refresh(dir, show.Options{MediaDir: f.MediaDir(), Slug: "show", Segments: not_ready}); err != nil {
 		t.Fatal(err)
 	}
+	return dir
+}
+
+func TestDeleteDuringPublishWaitingStopsItAndRemovesTheFiles(t *testing.T) {
+	asked := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked <- struct{}{}
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+	f, feeds := newFakeFetcherWith(t, "", store.Feed{Slug: "show", Source: "https://x", SponsorBlock: true}, Config{
+		SponsorBlock: sponsorblock.Client{BaseURL: server.URL, HTTP: server.Client()},
+		MaxWait:      24 * time.Hour,
+	})
+	dir := addHeldEpisode(t, f)
 	done := make(chan struct{})
 	go func() {
 		f.publishWaiting(context.Background())
@@ -445,5 +450,42 @@ func TestDeleteDuringPublishWaitingStopsItAndRemovesTheFiles(t *testing.T) {
 
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
 		t.Error("the feed's folder is still there after publishWaiting stopped")
+	}
+}
+
+func TestAFailedCutReusesTheSegmentsInsteadOfAskingAgain(t *testing.T) {
+	segments, requests := `[{"videoID": "vid", "segments": [{"category": "sponsor", "segment": [1, 2]}]}]`, 0
+	f := newWaitingFetcher(t, &segments, &requests)
+	ready := f.segmentsFor(context.Background(), "show")
+
+	first, _ := ready("vid", time.Now())
+	again, still_ready := ready("vid", time.Now())
+
+	if requests != 1 {
+		t.Errorf("%d requests, want 1: a retry after a failed cut must not ask SponsorBlock again within 10 minutes", requests)
+	}
+	if !still_ready || len(again) != len(first) || len(again) != 1 {
+		t.Errorf("retry got %v, ready %v, want the same segments and still ready", again, still_ready)
+	}
+}
+
+func TestPublishWaitingStaysOutWhileAFetchRuns(t *testing.T) {
+	segments, requests := `[{"videoID": "vid1", "segments": [{"category": "sponsor", "segment": [1, 2]}]}]`, 0
+	f, _ := newFakeFetcherWith(t, "", store.Feed{Slug: "show", Source: "https://x", SponsorBlock: true}, Config{
+		SponsorBlock: fakeSponsorBlock(t, &segments, &requests),
+		MaxWait:      24 * time.Hour,
+	})
+	dir := addHeldEpisode(t, f)
+	f.work.Lock()
+
+	f.publishWaiting(context.Background())
+	f.work.Unlock()
+
+	if requests != 0 {
+		t.Errorf("%d SponsorBlock requests while a fetch held the feed, want 0", requests)
+	}
+	details, err := show.Read(dir)
+	if err != nil || details.Waiting != 1 {
+		t.Errorf("waiting = %d (err %v), want the episode still held for the running fetch to handle", details.Waiting, err)
 	}
 }
