@@ -30,6 +30,8 @@ const (
 	held_check = 30 * time.Minute
 	// Refresh runs after every yt-dlp item, so a backfill would otherwise ask SponsorBlock hundreds of times per held episode
 	ask_again = 10 * time.Minute
+	// Held episodes refresh their answer every held_check, so an older answer belongs to one that is published or deleted
+	forget_after = 24 * time.Hour
 )
 
 type Config struct {
@@ -435,6 +437,11 @@ func (f *Fetcher) segmentsFor(ctx context.Context, slug string) func(string, tim
 			last = answer{at: time.Now(), segments: segments}
 			f.mu.Lock()
 			f.asked[id] = last
+			for other, old := range f.asked {
+				if time.Since(old.at) > forget_after {
+					delete(f.asked, other)
+				}
+			}
 			f.mu.Unlock()
 			if len(segments) == 0 && out_of_time {
 				log.Printf("%s: %s: no SponsorBlock segments after %s, publishing uncut", slug, id, f.max_wait)

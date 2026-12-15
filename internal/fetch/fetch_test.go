@@ -453,19 +453,17 @@ func TestDeleteDuringPublishWaitingStopsItAndRemovesTheFiles(t *testing.T) {
 	}
 }
 
-func TestAFailedCutReusesTheSegmentsInsteadOfAskingAgain(t *testing.T) {
+func TestFoundSegmentsAreReusedWithinTenMinutes(t *testing.T) {
 	segments, requests := `[{"videoID": "vid", "segments": [{"category": "sponsor", "segment": [1, 2]}]}]`, 0
 	f := newWaitingFetcher(t, &segments, &requests)
 	ready := f.segmentsFor(context.Background(), "show")
 
 	first, _ := ready("vid", time.Now())
+	segments = ""
 	again, still_ready := ready("vid", time.Now())
 
-	if requests != 1 {
-		t.Errorf("%d requests, want 1: a retry after a failed cut must not ask SponsorBlock again within 10 minutes", requests)
-	}
-	if !still_ready || len(again) != len(first) || len(again) != 1 {
-		t.Errorf("retry got %v, ready %v, want the same segments and still ready", again, still_ready)
+	if len(first) != 1 || !slices.Equal(again, first) || !still_ready {
+		t.Errorf("retry got %v, ready %v, want the first answer %v: SponsorBlock now has none, so only a reused answer passes", again, still_ready, first)
 	}
 }
 
@@ -487,5 +485,44 @@ func TestPublishWaitingStaysOutWhileAFetchRuns(t *testing.T) {
 	details, err := show.Read(dir)
 	if err != nil || details.Waiting != 1 {
 		t.Errorf("waiting = %d (err %v), want the episode still held for the running fetch to handle", details.Waiting, err)
+	}
+}
+
+func TestOldAnswersAreForgotten(t *testing.T) {
+	segments, requests := "", 0
+	f := newWaitingFetcher(t, &segments, &requests)
+	f.asked["published"] = answer{at: time.Now().Add(-25 * time.Hour)}
+	f.asked["waiting"] = answer{at: time.Now().Add(-20 * time.Minute)}
+
+	f.segmentsFor(context.Background(), "show")("new", time.Now())
+
+	if _, kept := f.asked["published"]; kept {
+		t.Error("an answer from 25 h ago is still kept; the map would grow for as long as the server runs")
+	}
+	if _, kept := f.asked["waiting"]; !kept {
+		t.Error("a held episode's recent answer was forgotten, so a failed re-ask could not fall back to it")
+	}
+}
+
+func TestAFailedReAskKeepsTheLastSegments(t *testing.T) {
+	failing := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failing {
+			http.Error(w, "down", http.StatusInternalServerError)
+			return
+		}
+		w.Write([]byte(`[{"videoID": "vid", "segments": [{"category": "sponsor", "segment": [1, 2]}]}]`))
+	}))
+	defer server.Close()
+	f := New(nil, Config{SponsorBlock: sponsorblock.Client{BaseURL: server.URL, HTTP: server.Client()}, MaxWait: 24 * time.Hour})
+	ready := f.segmentsFor(context.Background(), "show")
+	first, _ := ready("vid", time.Now())
+	f.asked["vid"] = answer{at: time.Now().Add(-ask_again), segments: first}
+	failing = true
+
+	again, still_ready := ready("vid", time.Now())
+
+	if len(first) != 1 || !slices.Equal(again, first) || !still_ready {
+		t.Errorf("after a failed re-ask: %v, ready %v; want the last segments %v and still ready", again, still_ready, first)
 	}
 }
